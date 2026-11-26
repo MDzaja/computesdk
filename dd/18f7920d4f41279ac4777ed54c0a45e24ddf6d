@@ -1,0 +1,19 @@
+packages/daytona/package.json
+  s_25250db584a0fb::t_7c23885ac60ee8 32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dd18f7920d4f41279ac4777ed54c0a45e24ddf6d",
+  "prompts": {},
+  "sessions": {
+    "s_25250db584a0fb": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_de817f30affeoAZc1fPuGcFj1e",
+        "model": "unknown"
+      },
+      "human_author": "MDzaja <mirkodzaja0@gmail.com>"
+    }
+  }
+}
