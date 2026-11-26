@@ -1,0 +1,14 @@
+packages/daytona/src/index.ts
+  h_e7759ddd73fa65 10-11,42-44,67-115,184-186,194-195,197,204,224-237,243-244,258,300,304-305,310,348,354,357,360,370,379,388-395,403-408,423
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3c3f25d3aa82361d486f58022cdea026a760cec1",
+  "prompts": {},
+  "humans": {
+    "h_e7759ddd73fa65": {
+      "author": "MDzaja <mirkodzaja0@gmail.com>"
+    }
+  }
+}
