@@ -7,7 +7,8 @@ import type { DaytonaV2Client } from '@daytona/sdk';
 import { ImageBuilder, NotFoundError, Sandbox as DaytonaSandbox } from '@daytona/sdk/v2';
 import type { CreateSandboxOptions } from '@daytona/sdk/v2';
 import { resolveVolumeRef, isUnifiedVolumeMounts, withVolumeSettle, errorText } from '@computesdk/provider';
-import { defineProvider, escapeShellArg, InstanceSizeError } from '@computesdk/provider';
+import { defineProvider, escapeShellArg, InstanceSizeError, TIMEOUT_EXIT_CODE } from '@computesdk/provider';
+import { posix } from 'node:path';
 
 import type {
   CommandResult, InstanceInfo, CreateInstanceOptions, FileEntry, RunCommandOptions, InstanceSizeClass,
@@ -38,6 +39,9 @@ const DAYTONA_SIZE_DISK_GIB: Readonly<Partial<Record<InstanceSizeClass, number>>
   lg: 40,
 });
 
+/** Pause and resume can outlast the SDK's default wait. */
+const LIFECYCLE_TIMEOUT_S = 300;
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -58,6 +62,55 @@ async function collect<T>(items: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
   for await (const item of items) out.push(item);
   return out;
+}
+
+/** Prefixes v2 refuses at the start of a snapshot or image name. */
+const RESERVED_NAME = /^(sbx_|vol_|fn_|img_|snap_|snap-|build-|refs|by-digest|prj-|glb-|\.)/;
+
+/** A caller name v2 accepts: [A-Za-z0-9._-], 1-128 chars, no reserved prefix. */
+function artifactName(name: string | undefined): string {
+  const base = (name ?? '').replace(/[^A-Za-z0-9._-]/g, '-') || `snapshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return (RESERVED_NAME.test(base) ? `csdk-${base}` : base).slice(0, 128);
+}
+
+/** The API row can trail the started state a client waited on (capture answers 409 "vm status is pending"). */
+async function retryWhileRowLags<T>(op: () => Promise<T>, budgetMs = 10_000): Promise<T> {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    try {
+      return await op();
+    } catch (error) {
+      const lagging = (error as { statusCode?: number }).statusCode === 409 && /status is (pending|assigned|booting)/.test(errorText(error));
+      if (!lagging || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+}
+
+/** A deleted sandbox can hold its snapshot for a moment after delete() returns (409). */
+async function retryWhileReferenced(op: () => Promise<void>, budgetMs = 60_000): Promise<void> {
+  const deadline = Date.now() + budgetMs;
+  for (let delay = 500; ; delay = Math.min(delay * 2, 5_000)) {
+    try {
+      return await op();
+    } catch (error) {
+      if (isNotFound(error)) return;
+      if ((error as { statusCode?: number }).statusCode !== 409 || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+/** v2 toolbox paths must be absolute; v0 resolved relative ones against the working directory. */
+const workDirs = new WeakMap<DaytonaSandbox, Promise<string>>();
+async function sandboxPath(sandbox: DaytonaSandbox, path: string): Promise<string> {
+  if (path.startsWith('/')) return path;
+  let dir = workDirs.get(sandbox);
+  if (!dir) {
+    dir = sandbox.exec('pwd').then((r) => r.stdout.trim() || '/');
+    workDirs.set(sandbox, dir);
+  }
+  return posix.join(await dir, path);
 }
 
 /**
@@ -128,6 +181,9 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
             language: _language,
             image: nativeImage,
             snapshot: nativeSnapshot,
+            autoStopInterval,
+            autoDeleteInterval: _autoDeleteInterval,
+            autoArchiveInterval: _autoArchiveInterval,
             ...providerOptions
           } = (options || {}) as CreateInstanceOptions & Record<string, any>;
 
@@ -135,13 +191,17 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
           // carries `volume`; a provider-native volumes spec reaches the SDK untouched.
           const unifiedVolumes = isUnifiedVolumeMounts(volumes) ? volumes : undefined;
 
+          // Persistent by default so pause/resume work (v2 pauses and resumes only persistent Linux
+          // sandboxes); a caller can still pass `persistent: false`.
           const createOptions: Record<string, any> = {
+            persistent: true,
             ...providerOptions,
             ...(volumes !== undefined && {
               volumes: unifiedVolumes
                 ? unifiedVolumes.map((m: any) => ({
                   volumeId: resolveVolumeRef(m.volume).id ?? resolveVolumeRef(m.volume).name,
                   mountPath: m.mountPath,
+                  ...(m.readOnly !== undefined && { readOnly: m.readOnly }),
                 }))
                 : volumes,
             }),
@@ -161,12 +221,27 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
             createOptions.labels = labels;
           }
 
-          if (timeout) createOptions.waitSeconds = Math.ceil(timeout / 1000);
+          // ComputeSDK `timeout` is the sandbox lifetime. v2 deletes a sandbox 300 s after create unless the
+          // lifecycle policy sets `timeoutSeconds` (up to the plan maximum).
+          if (timeout && createOptions.lifecyclePolicy?.timeoutSeconds === undefined) {
+            createOptions.lifecyclePolicy = { ...createOptions.lifecyclePolicy, timeoutSeconds: Math.ceil(timeout / 1000) };
+          }
+          // v0 auto-stop (idle minutes) -> v2 idle expiry; an ephemeral Linux sandbox can only be deleted.
+          if (typeof autoStopInterval === 'number' && autoStopInterval > 0 && createOptions.lifecyclePolicy?.idleExpirySeconds === undefined) {
+            createOptions.lifecyclePolicy = { ...createOptions.lifecyclePolicy, idleExpirySeconds: autoStopInterval * 60, onIdleTimeout: 'delete' };
+          }
+
+          // A persistent sandbox's default timeout action is pause; ComputeSDK's lifetime means delete.
+          if (createOptions.persistent !== false && createOptions.lifecyclePolicy?.onTimeout === undefined) {
+            createOptions.lifecyclePolicy = { ...createOptions.lifecyclePolicy, onTimeout: 'delete' };
+          }
 
           // v2 snapshots (memory + disk) boot through createFromSnapshot;
           // templates are registered v2 images, the successor of v0 snapshots.
           // A native `image` is a registry ref (as on v0), which v2 only boots via a build.
           const snapshot = snapshotId || nativeSnapshot;
+          // A memory snapshot fixes the VM shape: shape options merged in from defaults do not apply to a restore.
+          if (snapshot) for (const key of ['resources', 'cpuArch', 'cpuType', 'spot', 'persistent']) delete createOptions[key];
           const session = snapshot
             ? await d.createFromSnapshot(snapshot, createOptions as any)
             : nativeImage && !templateId
@@ -180,7 +255,7 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
               throw new Error(`Daytona authentication failed. Please check your DAYTONA_API_KEY environment variable (${error.message})`);
             }
             if (error.message.includes('quota') || error.message.includes('limit')) {
-              throw new Error(`Daytona quota exceeded. Please check your usage at https://daytona.io/`);
+              throw new Error(`Daytona quota exceeded: ${errorText(error)}`);
             }
           }
           throw new Error(`Failed to create Daytona sandbox: ${error instanceof Error ? error.message : String(error)}`);
@@ -222,15 +297,17 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
             ? `nohup sh -c ${shellQuote(command)} > /dev/null 2>&1 &`
             : command;
           const env = options?.env && Object.keys(options.env).length > 0 ? options.env : undefined;
+          const deadline = options?.timeout !== undefined ? Math.max(1, Math.ceil(options.timeout / 1000)) : undefined;
           const result = await sandbox.exec(fullCommand, {
             ...(options?.cwd && { cwd: options.cwd }),
             ...(env && { env }),
-            ...(options?.timeout !== undefined && { timeoutSeconds: Math.max(1, Math.ceil(options.timeout / 1000)) }),
+            // The sandbox kills the process tree at the deadline (v0 did too); the wait budget only covers the kill.
+            ...(deadline !== undefined && { executionTimeoutSeconds: deadline, timeoutSeconds: deadline + 30 }),
           });
           return {
             stdout: result.stdout,
             stderr: result.stderr,
-            exitCode: result.exitCode ?? (result.reason === 'exited' ? 0 : 1),
+            exitCode: result.reason === 'timed_out' ? TIMEOUT_EXIT_CODE : result.exitCode ?? 1,
             durationMs: Date.now() - startTime,
           };
         } catch (error) {
@@ -268,19 +345,19 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
       filesystem: {
         readFile: async (sandbox: DaytonaSandbox, path: string): Promise<string> => {
           try {
-            return await sandbox.fs.readText(path);
+            return await sandbox.fs.readText(await sandboxPath(sandbox, path));
           } catch (error) {
             throw new Error(`File not found or cannot be read: ${path} (${errorText(error)})`);
           }
         },
         writeFile: async (sandbox: DaytonaSandbox, path: string, content: string): Promise<void> => {
-          await sandbox.fs.writeText(path, content);
+          await sandbox.fs.writeText(await sandboxPath(sandbox, path), content);
         },
         mkdir: async (sandbox: DaytonaSandbox, path: string): Promise<void> => {
-          await sandbox.fs.mkdir(path, { mode: '755' });
+          await sandbox.fs.mkdir(await sandboxPath(sandbox, path), { mode: '755' });
         },
         readdir: async (sandbox: DaytonaSandbox, path: string): Promise<FileEntry[]> => {
-          const files = await sandbox.fs.list(path);
+          const files = await sandbox.fs.list(await sandboxPath(sandbox, path));
           return files.items.map((f) => ({
             name: f.name,
             type: f.isDir ? 'directory' as const : 'file' as const,
@@ -290,7 +367,7 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
         },
         exists: async (sandbox: DaytonaSandbox, path: string): Promise<boolean> => {
           try {
-            await sandbox.fs.stat(path);
+            await sandbox.fs.stat(await sandboxPath(sandbox, path));
             return true;
           } catch (error) {
             if (isNotFound(error)) return false;
@@ -299,7 +376,7 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
         },
         remove: async (sandbox: DaytonaSandbox, path: string): Promise<void> => {
           try {
-            await sandbox.fs.remove(path, { recursive: true });
+            await sandbox.fs.remove(await sandboxPath(sandbox, path), { recursive: true });
           } catch (error) {
             if (!isNotFound(error)) throw error;
           }
@@ -308,7 +385,14 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
 
       getInstance: (sandbox: DaytonaSandbox): DaytonaSandbox => sandbox,
 
-      // Daytona v2 Linux sandboxes are ephemeral: no stop/start or pause/resume.
+      // A persistent v2 sandbox (the default here) pauses with its memory, so running processes survive.
+      pause: async (sandbox: DaytonaSandbox): Promise<void> => {
+        await sandbox.pause({ timeoutSeconds: LIFECYCLE_TIMEOUT_S });
+      },
+      resume: async (sandbox: DaytonaSandbox): Promise<void> => {
+        await sandbox.resume({ timeoutSeconds: LIFECYCLE_TIMEOUT_S });
+      },
+      pauseCapabilities: { memory: true },
     },
 
     // v2 snapshots capture memory and disk of a running sandbox.
@@ -316,9 +400,12 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
       capabilities: { scope: 'rootfs', memory: true, destroysSource: false },
       create: async (config: DaytonaConfig, sandboxId: string, options?: { name?: string }) => {
         try {
-          const name = options?.name || `snapshot-${Date.now()}`;
-          const sandbox = await client(config).get(sandboxId);
-          const snapshot = await sandbox.createSnapshot(name);
+          const d = client(config);
+          const sandbox = await d.get(sandboxId);
+          const captured = await retryWhileRowLags(() => sandbox.createSnapshot(artifactName(options?.name)));
+          // A restore answers 409 SNAPSHOT_NOT_READY until the capture finishes.
+          const snapshot = await d.snapshots.get(captured.id, { wait: 'ready', timeoutSeconds: 900 });
+          if (snapshot.status !== 'ready') throw new Error(`snapshot ${snapshot.id} is ${snapshot.status}${snapshot.error ? `: ${snapshot.error}` : ''}`);
           return { id: snapshot.id, provider: 'daytona', createdAt: new Date(snapshot.createdAt), metadata: { name: snapshot.name, status: snapshot.status } };
         } catch (error) {
           throw new Error(`Failed to create Daytona snapshot: ${errorText(error)}`);
@@ -333,7 +420,7 @@ export const daytona = defineProvider<DaytonaSandbox, DaytonaConfig>({
         } catch { return []; }
       },
       delete: async (config: DaytonaConfig, snapshotId: string) => {
-        try { await client(config).snapshots.delete(snapshotId); } catch { /* ignore */ }
+        await retryWhileReferenced(() => client(config).snapshots.delete(snapshotId));
       }
     },
 
